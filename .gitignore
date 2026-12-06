@@ -1,0 +1,37 @@
+# Environment files and local secrets
+.env
+.env.*
+!.env.example
+!.env.*.example
+**/.env
+**/.env.*
+!**/.env.example
+!**/.env.*.example
+
+# Account level exports contain private customer and transaction data
+backend/data/receipts/*.csv
+
+# Generated application and tool output
+**/node_modules/
+**/build/
+**/dist/
+**/.dart_tool/
+**/.flutter-plugins
+**/.flutter-plugins-dependencies
+**/coverage/
+**/__pycache__/
+**/*.py[cod]
+**/.pytest_cache/
+**/.venv/
+**/venv/
+**/target/
+**/.gradle/
+**/.idea/
+**/.vscode/*
+!.vscode/extensions.json
+!.vscode/settings.json
+
+# Local logs and OS metadata
+*.log
+Thumbs.db
+.DS_Store
