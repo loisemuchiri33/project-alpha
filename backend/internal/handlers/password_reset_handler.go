@@ -1,7 +1,9 @@
 package handlers
 
 import (
+	"errors"
 	"net/http"
+	"strings"
 
 	"github.com/gin-gonic/gin"
 	"github.com/zeni-lending/backend/internal/auth"
@@ -18,12 +20,26 @@ func (h *AuthHandler) ForgotPassword(c *gin.Context) {
 		RespondError(c, http.StatusServiceUnavailable, "auth unavailable")
 		return
 	}
-	// Always return the same response so callers cannot discover registered accounts.
-	if err := h.svc.RequestPasswordReset(c.Request.Context(), &req); err != nil && h.logger != nil {
-		h.logger.Error("forgot password request failed", "error", err)
+	req.Channel = strings.ToLower(strings.TrimSpace(req.Channel))
+	if req.Channel != "" && req.Channel != "email" && req.Channel != "whatsapp" {
+		RespondError(c, http.StatusBadRequest, "channel must be whatsapp or email")
+		return
+	}
+	// Unknown accounts keep the generic success response. Delivery failures are
+	// returned so a real user can choose the other channel or retry.
+	if err := h.svc.RequestPasswordReset(c.Request.Context(), &req); err != nil {
+		if errors.Is(err, auth.ErrInvalidPhone) {
+			RespondError(c, http.StatusBadRequest, "enter a valid Kenyan mobile number")
+			return
+		}
+		if h.logger != nil {
+			h.logger.Error("forgot password request failed", "error", err)
+		}
+		RespondError(c, http.StatusServiceUnavailable, "reset code could not be delivered; try the other option or retry later")
+		return
 	}
 	RespondOK(c, gin.H{
-		"message": "If an account exists for those details, a reset code was sent. Check your email.",
+		"message": "If an account exists for those details, a reset code was sent using the selected option.",
 	})
 }
 

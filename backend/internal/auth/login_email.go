@@ -112,25 +112,19 @@ func (s *Service) beginStaffEmailOTP(ctx context.Context, user *User) (*StaffLog
 		code,
 	)
 
-	if s.emailSender != nil {
-		if err := s.emailSender.Send(user.Email, subject, body); err != nil {
+	if s.emailSender == nil {
+		_ = s.otpStore.Delete(ctx, key)
+		return nil, fmt.Errorf("unable to deliver verification code")
+	}
+	if err := s.emailSender.Send(user.Email, subject, body); err != nil {
+		if s.logger != nil {
 			s.logger.Error("staff login email failed", "user_id", user.ID, "error", err)
-			// Dev: keep OTP and print code so local testing is not blocked by Gmail.
-			if s.cfg != nil && s.cfg.Server.Mode != "release" {
-				s.logger.Info("STAFF LOGIN CODE (dev — email failed)", "email", maskEmailHint(user.Email), "code", code)
-			} else {
-				_ = s.otpStore.Delete(ctx, key)
-				return nil, fmt.Errorf("unable to deliver verification code")
-			}
-		} else if s.cfg != nil && s.cfg.Server.Mode != "release" {
-			// Also log in debug so you can finish login without opening mail.
-			s.logger.Info("STAFF LOGIN CODE (dev)", "email", maskEmailHint(user.Email), "code", code)
 		}
-	} else {
-		s.logger.Info("staff login OTP (no email sender — dev only)", "user_id", user.ID)
-		if s.cfg != nil && s.cfg.Server.Mode != "release" {
-			s.logger.Info("STAFF LOGIN CODE (dev)", "email", maskEmailHint(user.Email), "code", code)
-		}
+		_ = s.otpStore.Delete(ctx, key)
+		return nil, fmt.Errorf("unable to deliver verification code")
+	}
+	if s.logger != nil {
+		s.logger.Info("staff login OTP delivered", "user_id", user.ID)
 	}
 
 	return &StaffLoginChallenge{
@@ -141,7 +135,6 @@ func (s *Service) beginStaffEmailOTP(ctx context.Context, user *User) (*StaffLog
 		Message:          "A verification code was sent to your email. Enter it within 2 minutes.",
 	}, nil
 }
-
 
 // ResendStaffEmailOTP issues a new 2-minute code to the staff member's email.
 func (s *Service) ResendStaffEmailOTP(ctx context.Context, userID uuid.UUID) (*StaffLoginChallenge, error) {
@@ -185,11 +178,7 @@ func (s *Service) VerifyStaffEmailOTP(ctx context.Context, userID uuid.UUID, cod
 	if s.cfg != nil {
 		secret = s.cfg.JWT.Secret
 	}
-	expected := otp.CodeHash
-	if expected == "" && otp.Code != "" {
-		expected = hashOTP(otp.Code, secret)
-	}
-	if !verifyOTP(code, expected, secret) {
+	if !verifyOTP(code, otp.CodeHash, secret) {
 		otp.Attempts++
 		otp.Code = ""
 		_ = s.otpStore.Set(ctx, key, otp)

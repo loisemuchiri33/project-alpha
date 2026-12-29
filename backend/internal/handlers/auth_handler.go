@@ -49,12 +49,27 @@ func (h *AuthHandler) Register(c *gin.Context) {
 	req.FirstName = middleware.SanitizeString(req.FirstName, 50)
 	req.LastName = middleware.SanitizeString(req.LastName, 50)
 	req.Password = strings.TrimSpace(req.Password)
-	if len(req.Phone) < 10 || !isStrongPassword(req.Password) {
+	if !isStrongPassword(req.Password) {
 		RespondError(c, http.StatusBadRequest, "password must be 10–128 characters with letters, numbers, and a symbol")
 		return
 	}
 	user, err := h.svc.Register(c.Request.Context(), &req)
 	if err != nil {
+		if errors.Is(err, auth.ErrInvalidPhone) {
+			RespondError(c, http.StatusBadRequest, "enter a valid Kenyan mobile number")
+			return
+		}
+		if errors.Is(err, auth.ErrOTPEmailRequired) {
+			RespondError(c, http.StatusBadRequest, "email is required to receive your verification code")
+			return
+		}
+		if user != nil && errors.Is(err, auth.ErrOTPDelivery) {
+			RespondCreated(c, gin.H{
+				"user": user, "otp_sent": false,
+				"message": "Account created, but the verification code could not be delivered. Choose a delivery option and resend it.",
+			})
+			return
+		}
 		if errors.Is(err, auth.ErrUserExists) {
 			RespondError(c, http.StatusConflict, "user already exists")
 			return
@@ -63,7 +78,8 @@ func (h *AuthHandler) Register(c *gin.Context) {
 		RespondError(c, http.StatusInternalServerError, "registration failed")
 		return
 	}
-	RespondCreated(c, gin.H{"user": user, "message": "OTP sent to phone"})
+	channel := h.svc.DefaultOTPChannel()
+	RespondCreated(c, gin.H{"user": user, "otp_sent": true, "message": "Verification code sent via " + channel + "."})
 }
 
 func (h *AuthHandler) Login(c *gin.Context) {
@@ -234,7 +250,6 @@ func (h *AuthHandler) VerifyStaffEmailOTP(c *gin.Context) {
 	RespondOK(c, resp)
 }
 
-
 func (h *AuthHandler) ResendStaffEmailOTP(c *gin.Context) {
 	var body struct {
 		UserID string `json:"user_id"`
@@ -278,17 +293,35 @@ func (h *AuthHandler) VerifyOTP(c *gin.Context) {
 
 func (h *AuthHandler) SendOTP(c *gin.Context) {
 	var req struct {
-		Phone string `json:"phone" binding:"required"`
+		Phone   string `json:"phone" binding:"required"`
+		Channel string `json:"channel"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
 		RespondValidationError(c, err)
 		return
 	}
-	if err := h.svc.SendOTP(c.Request.Context(), req.Phone); err != nil {
-		RespondError(c, http.StatusInternalServerError, "failed to send OTP")
+	channel := strings.ToLower(strings.TrimSpace(req.Channel))
+	if channel == "" {
+		channel = h.svc.DefaultOTPChannel()
+	}
+	if channel != "" && channel != "whatsapp" && channel != "email" {
+		RespondError(c, http.StatusBadRequest, "channel must be whatsapp or email")
 		return
 	}
-	RespondOK(c, gin.H{"message": "OTP sent"})
+	if err := h.svc.SendOTP(c.Request.Context(), req.Phone, channel); err != nil {
+		if errors.Is(err, auth.ErrInvalidPhone) {
+			RespondError(c, http.StatusBadRequest, "enter a valid Kenyan mobile number")
+			return
+		}
+		if errors.Is(err, auth.ErrUserNotFound) {
+			RespondError(c, http.StatusNotFound, "phone verification is unavailable for this account")
+			return
+		}
+		h.logger.Error("phone OTP delivery failed", "channel", channel, "error", err)
+		RespondError(c, http.StatusServiceUnavailable, "code could not be delivered; try the other option or retry later")
+		return
+	}
+	RespondOK(c, gin.H{"message": "Verification code sent via " + channel + ".", "channel": channel})
 }
 
 func (h *AuthHandler) RefreshToken(c *gin.Context) {
@@ -349,7 +382,6 @@ func (h *AuthHandler) ChangePassword(c *gin.Context) {
 	}
 	RespondOK(c, gin.H{"message": "password updated"})
 }
-
 
 // isStrongPassword requires min 10 chars, letter, digit, and one symbol.
 // Extreme policy for a regulated lending stack.

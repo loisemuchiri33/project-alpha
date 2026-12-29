@@ -9,14 +9,16 @@ import (
 )
 
 type Config struct {
-	Server   ServerConfig
-	Database DatabaseConfig
-	Redis    RedisConfig
-	JWT      JWTConfig
-	Mpesa    MpesaConfig
-	SMS      SMSConfig
-	Email    EmailConfig
-	Storage  StorageConfig
+	Server            ServerConfig
+	Database          DatabaseConfig
+	Redis             RedisConfig
+	JWT               JWTConfig
+	Mpesa             MpesaConfig
+	SMS               SMSConfig
+	Email             EmailConfig
+	WhatsApp          WhatsAppConfig
+	OTPDefaultChannel string
+	Storage           StorageConfig
 }
 
 type ServerConfig struct {
@@ -28,16 +30,16 @@ type ServerConfig struct {
 }
 
 type DatabaseConfig struct {
-	Host           string
-	Port           string
-	User           string
-	Password       string
-	Name           string
-	SSLMode        string
-	MaxOpenConns   int
-	MaxIdleConns   int
+	Host            string
+	Port            string
+	User            string
+	Password        string
+	Name            string
+	SSLMode         string
+	MaxOpenConns    int
+	MaxIdleConns    int
 	ConnMaxLifetime time.Duration
-	MigrationsPath string
+	MigrationsPath  string
 }
 
 type RedisConfig struct {
@@ -57,17 +59,17 @@ type JWTConfig struct {
 }
 
 type MpesaConfig struct {
-	ConsumerKey     string
-	ConsumerSecret  string
-	Passkey         string
-	ShortCode       string
-	InitiatorName   string
-	Certificate     string
-	BaseURL         string
-	CallbackURL     string
-	TimeoutURL      string
-	ResultURL       string
-	CallbackSecret  string // shared secret required on callback header
+	ConsumerKey    string
+	ConsumerSecret string
+	Passkey        string
+	ShortCode      string
+	InitiatorName  string
+	Certificate    string
+	BaseURL        string
+	CallbackURL    string
+	TimeoutURL     string
+	ResultURL      string
+	CallbackSecret string // shared secret required on callback header
 }
 
 type SMSConfig struct {
@@ -86,6 +88,13 @@ type EmailConfig struct {
 	From     string
 }
 
+type WhatsAppConfig struct {
+	TwilioAccountSID string
+	TwilioAuthToken  string
+	TwilioFrom       string
+	TwilioContentSID string
+}
+
 type StorageConfig struct {
 	Endpoint  string
 	AccessKey string
@@ -95,8 +104,8 @@ type StorageConfig struct {
 }
 
 var knownWeakJWT = map[string]struct{}{
-	"": {},
-	"zeni-jwt-secret-change-in-production":                        {},
+	"":                                     {},
+	"zeni-jwt-secret-change-in-production": {},
 	"change-me-to-a-long-random-secret-at-least-32-chars":        {},
 	"change-me-to-a-long-random-secret-at-least-32-chars-please": {},
 }
@@ -111,16 +120,16 @@ func Load() *Config {
 			WriteTimeout: getEnvInt("SERVER_WRITE_TIMEOUT", 30),
 		},
 		Database: DatabaseConfig{
-			Host:           getEnv("DB_HOST", "localhost"),
-			Port:           getEnv("DB_PORT", "5432"),
-			User:           getEnv("DB_USER", "zeni"),
-			Password:       getEnv("DB_PASSWORD", ""),
-			Name:           getEnv("DB_NAME", "zeni"),
-			SSLMode:        getEnv("DB_SSLMODE", "disable"),
-			MaxOpenConns:   getEnvInt("DB_MAX_OPEN_CONNS", 25),
-			MaxIdleConns:   getEnvInt("DB_MAX_IDLE_CONNS", 5),
+			Host:            getEnv("DB_HOST", "localhost"),
+			Port:            getEnv("DB_PORT", "5432"),
+			User:            getEnv("DB_USER", "zeni"),
+			Password:        getEnv("DB_PASSWORD", ""),
+			Name:            getEnv("DB_NAME", "zeni"),
+			SSLMode:         getEnv("DB_SSLMODE", "disable"),
+			MaxOpenConns:    getEnvInt("DB_MAX_OPEN_CONNS", 25),
+			MaxIdleConns:    getEnvInt("DB_MAX_IDLE_CONNS", 5),
 			ConnMaxLifetime: time.Duration(getEnvInt("DB_CONN_MAX_LIFETIME", 30)) * time.Minute,
-			MigrationsPath: getEnv("DB_MIGRATIONS_PATH", "migrations"),
+			MigrationsPath:  getEnv("DB_MIGRATIONS_PATH", "migrations"),
 		},
 		Redis: RedisConfig{
 			Host:         getEnv("REDIS_HOST", "localhost"),
@@ -163,6 +172,13 @@ func Load() *Config {
 			Password: getEnv("SMTP_PASSWORD", ""),
 			From:     getEnv("SMTP_FROM", ""),
 		},
+		WhatsApp: WhatsAppConfig{
+			TwilioAccountSID: getEnv("TWILIO_ACCOUNT_SID", ""),
+			TwilioAuthToken:  getEnv("TWILIO_AUTH_TOKEN", ""),
+			TwilioFrom:       getEnv("TWILIO_WHATSAPP_FROM", ""),
+			TwilioContentSID: getEnv("TWILIO_WHATSAPP_CONTENT_SID", ""),
+		},
+		OTPDefaultChannel: strings.ToLower(strings.TrimSpace(getEnv("OTP_DEFAULT_CHANNEL", "email"))),
 		Storage: StorageConfig{
 			Endpoint:  getEnv("STORAGE_ENDPOINT", "localhost:9000"),
 			AccessKey: getEnv("STORAGE_ACCESS_KEY", ""),
@@ -231,7 +247,6 @@ func getEnvBool(key string, defaultVal bool) bool {
 	return defaultVal
 }
 
-
 // ValidateSecrets fails closed in release when critical secrets are weak or missing.
 // Goal: external attackers should not benefit from default/dev configuration.
 func (c *Config) ValidateSecrets() error {
@@ -261,6 +276,12 @@ func (c *Config) ValidateSecrets() error {
 	// Staff OTP delivery must work in production
 	if strings.TrimSpace(c.Email.Host) == "" || strings.TrimSpace(c.Email.User) == "" || strings.TrimSpace(c.Email.Password) == "" {
 		return fmt.Errorf("SMTP_HOST, SMTP_USER and SMTP_PASSWORD are required in release mode (staff OTP)")
+	}
+	if c.OTPDefaultChannel != "email" && c.OTPDefaultChannel != "whatsapp" {
+		return fmt.Errorf("OTP_DEFAULT_CHANNEL must be email or whatsapp")
+	}
+	if c.OTPDefaultChannel == "whatsapp" && (strings.TrimSpace(c.WhatsApp.TwilioAccountSID) == "" || strings.TrimSpace(c.WhatsApp.TwilioAuthToken) == "" || strings.TrimSpace(c.WhatsApp.TwilioFrom) == "" || strings.TrimSpace(c.WhatsApp.TwilioContentSID) == "") {
+		return fmt.Errorf("TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN, TWILIO_WHATSAPP_FROM, and TWILIO_WHATSAPP_CONTENT_SID are required in release mode (WhatsApp OTP)")
 	}
 
 	if strings.TrimSpace(c.Mpesa.CallbackSecret) == "" {

@@ -14,8 +14,9 @@ import (
 const resetTTL = 15 * time.Minute
 
 type ForgotPasswordRequest struct {
-	Phone string `json:"phone"`
-	Email string `json:"email"`
+	Phone   string `json:"phone"`
+	Email   string `json:"email"`
+	Channel string `json:"channel"`
 }
 
 type ResetPasswordRequest struct {
@@ -27,19 +28,24 @@ func (s *Service) RequestPasswordReset(ctx context.Context, req *ForgotPasswordR
 	if req == nil {
 		return fmt.Errorf("phone or email is required")
 	}
-	phone := strings.TrimSpace(req.Phone)
+	phoneInput := strings.TrimSpace(req.Phone)
 	email := strings.ToLower(strings.TrimSpace(req.Email))
-	if phone == "" && email == "" {
+	if phoneInput == "" && email == "" {
 		return fmt.Errorf("phone or email is required")
 	}
 	if s.otpStore == nil {
-		return nil
+		return fmt.Errorf("reset code storage unavailable")
 	}
 
 	var user *User
 	var err error
-	if phone != "" {
-		user, err = s.repo.FindByPhone(ctx, normalizePhone(phone))
+	phone := ""
+	if phoneInput != "" {
+		phone = normalizePhone(phoneInput)
+		if phone == "" {
+			return ErrInvalidPhone
+		}
+		user, err = s.repo.FindByPhone(ctx, phone)
 	} else if finder, ok := s.repo.(interface {
 		FindByEmail(context.Context, string) (*User, error)
 	}); ok {
@@ -50,13 +56,21 @@ func (s *Service) RequestPasswordReset(ctx context.Context, req *ForgotPasswordR
 	if err != nil || user == nil || !user.IsActive {
 		return nil
 	}
+	user.Phone = normalizePhone(user.Phone)
+	channel := strings.ToLower(strings.TrimSpace(req.Channel))
+	if channel == "" {
+		channel = s.defaultOTPChannel()
+	}
+	if channel != "whatsapp" && channel != "email" {
+		return fmt.Errorf("unsupported OTP delivery channel")
+	}
 
 	token, err := randomToken(24)
 	if err != nil {
-		return nil
+		return fmt.Errorf("generate password reset token: %w", err)
 	}
 
-	key := "pwdreset:" + token
+	key := "pwdreset:" + hashOTP(token, s.otpSecret())
 	if err := s.otpStore.Set(ctx, key, &OTP{
 		Code:      user.ID.String(),
 		ExpiresAt: time.Now().Add(resetTTL),
@@ -68,20 +82,16 @@ func (s *Service) RequestPasswordReset(ctx context.Context, req *ForgotPasswordR
 		return err
 	}
 
-	if s.emailSender != nil && strings.TrimSpace(user.Email) != "" {
-		subj := "ZENI — reset your password"
-		body := fmt.Sprintf("Hi %s,\n\nUse this code to reset your ZENI password (valid 15 minutes):\n\n%s\n\nIf you did not ask for this, ignore this message.\n\n- ZENI Security\n",
-			strings.TrimSpace(user.FirstName), token)
-		if err := s.emailSender.Send(user.Email, subj, body); err != nil {
-			if s.logger != nil {
-				s.logger.Error("password reset email send failed", "user_id", user.ID, "error", err)
-			}
-			return err
+	if err := s.deliverOTP(ctx, user, channel, token, "ZENI password reset code", "password reset", resetTTL); err != nil {
+		_ = s.otpStore.Delete(ctx, key)
+		if s.logger != nil {
+			s.logger.Error("password reset code delivery failed", "user_id", user.ID, "channel", channel, "error", err)
 		}
+		return fmt.Errorf("%w: %v", ErrOTPDelivery, err)
 	}
 
-	if s.cfg != nil && s.cfg.Server.Mode != "release" && s.logger != nil {
-		s.logger.Info("PASSWORD RESET TOKEN (dev only)", "user_id", user.ID)
+	if s.logger != nil {
+		s.logger.Info("password reset code delivered", "user_id", user.ID, "channel", channel)
 	}
 	return nil
 }
@@ -98,7 +108,7 @@ func (s *Service) ResetPasswordWithToken(ctx context.Context, req *ResetPassword
 		return fmt.Errorf("reset unavailable")
 	}
 
-	key := "pwdreset:" + token
+	key := "pwdreset:" + hashOTP(token, s.otpSecret())
 	rec, err := s.otpStore.Get(ctx, key)
 	if err != nil || rec == nil {
 		return fmt.Errorf("invalid or expired reset code")

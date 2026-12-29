@@ -14,16 +14,17 @@ import (
 	"github.com/zeni-lending/backend/internal/config"
 	"github.com/zeni-lending/backend/internal/database"
 	"github.com/zeni-lending/backend/internal/database/repositories"
+	"github.com/zeni-lending/backend/internal/email"
 	"github.com/zeni-lending/backend/internal/fraud"
 	"github.com/zeni-lending/backend/internal/handlers"
 	"github.com/zeni-lending/backend/internal/identity"
 	"github.com/zeni-lending/backend/internal/loan"
 	"github.com/zeni-lending/backend/internal/middleware"
+	"github.com/zeni-lending/backend/internal/otp"
 	"github.com/zeni-lending/backend/internal/payment"
 	"github.com/zeni-lending/backend/internal/referral"
-	"github.com/zeni-lending/backend/internal/email"
-	"github.com/zeni-lending/backend/internal/sms"
 	"github.com/zeni-lending/backend/internal/router"
+	"github.com/zeni-lending/backend/internal/sms"
 	"github.com/zeni-lending/backend/internal/workers"
 	"github.com/zeni-lending/backend/pkg/logger"
 )
@@ -99,6 +100,7 @@ func main() {
 	emailSvc := email.NewService(cfg.Email, log)
 	authSvc := auth.NewService(cfg, log, userRepo, otpStore, jwtSvc)
 	authSvc.SetEmailSender(emailSvc)
+	authSvc.SetOTPDispatcher(otp.NewTwilioWhatsApp(cfg.WhatsApp))
 	var refreshRepo *repositories.RefreshTokenRepo
 	if db != nil {
 		refreshRepo = repositories.NewRefreshTokenRepo(db.Pool, log)

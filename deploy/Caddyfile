@@ -12,5 +12,12 @@
 }
 
 {$API_DOMAIN} {
-	reverse_proxy api:8080
+	handle /zeni-release.apk {
+		root * /srv/downloads
+		header Content-Type application/vnd.android.package-archive
+		file_server
+	}
+	handle {
+		reverse_proxy api:8080
+	}
 }

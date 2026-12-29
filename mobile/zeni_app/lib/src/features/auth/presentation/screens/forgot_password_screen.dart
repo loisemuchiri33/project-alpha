@@ -41,6 +41,7 @@ class _ForgotPasswordScreenState extends ConsumerState<ForgotPasswordScreen> {
       await ref.read(dioProvider).post('/auth/forgot-password', data: {
         if (_phone.text.trim().isNotEmpty) 'phone': _phone.text.trim(),
         if (_email.text.trim().isNotEmpty) 'email': _email.text.trim(),
+        'channel': 'email',
       });
       if (!mounted) return;
       setState(() {
@@ -111,7 +112,7 @@ class _ForgotPasswordScreenState extends ConsumerState<ForgotPasswordScreen> {
           const SizedBox(height: 8),
           Text(
             _step == 0
-                ? 'Enter the phone or email on your Zeni account. We will send a reset code if it matches.'
+                ? 'Enter the phone or email on your Zeni account. We will email a reset code if it matches.'
                 : 'Paste the code from your email, then set a new password.',
             style: TextStyle(color: cs.onSurface.withValues(alpha: 0.65)),
           ),
@@ -128,7 +129,7 @@ class _ForgotPasswordScreenState extends ConsumerState<ForgotPasswordScreen> {
               controller: _email,
               keyboardType: TextInputType.emailAddress,
               style: TextStyle(color: cs.onSurface),
-              decoration: const InputDecoration(labelText: 'Email (optional)', prefixIcon: Icon(Icons.email_outlined)),
+              decoration: const InputDecoration(labelText: 'Account email (optional)', prefixIcon: Icon(Icons.email_outlined)),
             ),
             const SizedBox(height: 20),
             FilledButton(

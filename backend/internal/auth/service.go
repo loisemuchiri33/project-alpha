@@ -28,7 +28,10 @@ var (
 	ErrAccountClosed      = errors.New("account closed or suspended — contact support")
 	ErrUserNotFound       = errors.New("user not found")
 	ErrUserExists         = errors.New("user already exists")
+	ErrInvalidPhone       = errors.New("invalid Kenyan phone number")
+	ErrOTPEmailRequired   = errors.New("email is required for verification")
 	ErrInvalidOTP         = errors.New("invalid or expired OTP")
+	ErrOTPDelivery        = errors.New("OTP delivery failed")
 	ErrEmailRequired      = errors.New("staff account requires a verified email")
 	ErrStaffOTPRequired   = errors.New("email verification code required")
 	ErrTokenExpired       = errors.New("token expired")
@@ -48,15 +51,16 @@ func EnsureAccountUsable(u *User) error {
 }
 
 type Service struct {
-	cfg         *config.Config
-	logger      *logger.Logger
-	repo        UserRepository
-	otpStore    OTPStore
-	referral    ReferralApplier
-	tokenGen    TokenGenerator
-	emailSender EmailSender
-	refreshStore RefreshTokenStore
-	alerter     SecurityAlerter
+	cfg           *config.Config
+	logger        *logger.Logger
+	repo          UserRepository
+	otpStore      OTPStore
+	referral      ReferralApplier
+	tokenGen      TokenGenerator
+	emailSender   EmailSender
+	otpDispatcher OTPDispatcher
+	refreshStore  RefreshTokenStore
+	alerter       SecurityAlerter
 }
 
 // SecurityAlerter notifies the CEO / security channel of high-risk events.
@@ -67,6 +71,12 @@ type SecurityAlerter interface {
 // EmailSender sends transactional email (staff login OTP).
 type EmailSender interface {
 	Send(to, subject, body string) error
+}
+
+// OTPDispatcher sends phone OTPs over WhatsApp or another phone channel.
+// phoneE164 is always in +254... form.
+type OTPDispatcher interface {
+	SendPhoneOTP(ctx context.Context, phoneE164, code string) error
 }
 
 type UserRepository interface {
@@ -149,7 +159,7 @@ type OTP struct {
 }
 
 type RegisterRequest struct {
-	Phone        string `json:"phone" validate:"required,regexp=^254[0-9]{9}$"`
+	Phone        string `json:"phone" validate:"required"`
 	FirstName    string `json:"first_name" validate:"required,min=2,max=50"`
 	LastName     string `json:"last_name" validate:"required,min=2,max=50"`
 	Email        string `json:"email" validate:"omitempty,email"`
@@ -182,9 +192,10 @@ func NewService(cfg *config.Config, logger *logger.Logger, repo UserRepository, 
 	return &Service{cfg: cfg, logger: logger, repo: repo, otpStore: otpStore, tokenGen: tokenGen}
 }
 
-func (s *Service) SetEmailSender(e EmailSender) { s.emailSender = e }
+func (s *Service) SetEmailSender(e EmailSender)        { s.emailSender = e }
+func (s *Service) SetOTPDispatcher(d OTPDispatcher)    { s.otpDispatcher = d }
 func (s *Service) SetRefreshStore(r RefreshTokenStore) { s.refreshStore = r }
-func (s *Service) SetAlerter(a SecurityAlerter) { s.alerter = a }
+func (s *Service) SetAlerter(a SecurityAlerter)        { s.alerter = a }
 
 // ReferralApplier links referred_by on register (implemented by referral.Service).
 type ReferralApplier interface {
@@ -193,9 +204,16 @@ type ReferralApplier interface {
 
 func (s *Service) SetReferral(r ReferralApplier) { s.referral = r }
 
-
 func (s *Service) Register(ctx context.Context, req *RegisterRequest) (*User, error) {
 	phone := normalizePhone(req.Phone)
+	if phone == "" {
+		return nil, ErrInvalidPhone
+	}
+	req.Email = strings.ToLower(strings.TrimSpace(req.Email))
+	if s.defaultOTPChannel() == "email" && req.Email == "" {
+		return nil, ErrOTPEmailRequired
+	}
+	req.Phone = phone
 	existing, _ := s.repo.FindByPhone(ctx, phone)
 	if existing != nil {
 		return nil, ErrUserExists
@@ -220,8 +238,12 @@ func (s *Service) Register(ctx context.Context, req *RegisterRequest) (*User, er
 			s.logger.Warn("referral code not applied", "user_id", user.ID, "error", err)
 		}
 	}
-	s.SendOTP(ctx, phone)
-	s.logger.Info("user registered", "user_id", user.ID, "phone", phone)
+	if err := s.SendOTP(ctx, phone, s.defaultOTPChannel()); err != nil {
+		return user, fmt.Errorf("%w: %v", ErrOTPDelivery, err)
+	}
+	if s.logger != nil {
+		s.logger.Info("user registered", "user_id", user.ID, "phone", maskPhone(phone))
+	}
 	return user, nil
 }
 
@@ -249,43 +271,81 @@ func (s *Service) Login(ctx context.Context, req *LoginRequest) (*AuthResponse, 
 	return &AuthResponse{AccessToken: accessToken, RefreshToken: refreshToken, ExpiresIn: s.cfg.JWT.AccessTTL, User: user}, nil
 }
 
-func (s *Service) SendOTP(ctx context.Context, phone string) error {
+func (s *Service) SendOTP(ctx context.Context, phone, channel string) error {
 	phone = normalizePhone(phone)
-	code := generateOTP()
-	otp := &OTP{
-		CodeHash:  hashOTP(code, s.cfg.JWT.Secret),
-		ExpiresAt: time.Now().Add(3 * time.Minute),
-		Attempts:  0,
+	if phone == "" {
+		return ErrInvalidPhone
+	}
+	if s.otpStore == nil {
+		return fmt.Errorf("OTP storage is unavailable")
+	}
+	user, err := s.repo.FindByPhone(ctx, phone)
+	if err != nil || user == nil || user.IsPhoneVerified {
+		return ErrUserNotFound
+	}
+	if strings.TrimSpace(channel) == "" {
+		channel = s.defaultOTPChannel()
+	}
+	code, err := generateNumericOTP(6)
+	if err != nil {
+		return fmt.Errorf("generate OTP: %w", err)
+	}
+	secret := ""
+	if s.cfg != nil {
+		secret = s.cfg.JWT.Secret
 	}
 	key := fmt.Sprintf("otp:%s", phone)
-	if err := s.otpStore.Set(ctx, key, otp); err != nil {
+	if err := s.otpStore.Set(ctx, key, &OTP{
+		CodeHash: hashOTP(code, secret), ExpiresAt: time.Now().Add(10 * time.Minute),
+	}); err != nil {
 		return fmt.Errorf("failed to store OTP: %w", err)
 	}
-	// Never log OTP codes — logs are a common credential leak path.
-	// SMS delivery is handled by the SMS service layer when wired.
-	s.logger.Info("OTP sent", "phone", maskPhone(phone))
-	_ = code // delivered via SMS channel by caller/service integration
+	user.Phone = phone
+	if err := s.deliverOTP(ctx, user, channel, code, "ZENI phone verification code", "phone verification", 10*time.Minute); err != nil {
+		_ = s.otpStore.Delete(ctx, key)
+		return fmt.Errorf("%w: %v", ErrOTPDelivery, err)
+	}
+	if s.logger != nil {
+		s.logger.Info("phone OTP delivered", "phone", maskPhone(phone), "channel", strings.ToLower(channel))
+	}
 	return nil
+}
+
+func (s *Service) deliverOTP(ctx context.Context, user *User, channel, code, subject, purpose string, ttl time.Duration) error {
+	switch strings.ToLower(strings.TrimSpace(channel)) {
+	case "whatsapp":
+		if s.otpDispatcher == nil {
+			return fmt.Errorf("WhatsApp OTP delivery is unavailable")
+		}
+		return s.otpDispatcher.SendPhoneOTP(ctx, user.Phone, code)
+	case "email":
+		if s.emailSender == nil || strings.TrimSpace(user.Email) == "" {
+			return fmt.Errorf("email OTP delivery is unavailable")
+		}
+		body := fmt.Sprintf("Hi %s,\n\nYour ZENI %s code is %s. It expires in %d minutes. If you did not request this, ignore this message.\n\n- ZENI Security\n",
+			strings.TrimSpace(user.FirstName), purpose, code, int(ttl.Minutes()))
+		return s.emailSender.Send(user.Email, subject, body)
+	default:
+		return fmt.Errorf("unsupported OTP delivery channel")
+	}
 }
 
 func (s *Service) VerifyOTP(ctx context.Context, phone string, code string) error {
 	phone = normalizePhone(phone)
+	if phone == "" || s.otpStore == nil {
+		return ErrInvalidOTP
+	}
 	key := fmt.Sprintf("otp:%s", phone)
 	otp, err := s.otpStore.Get(ctx, key)
 	if err != nil {
 		return ErrInvalidOTP
 	}
-	// Max 3 attempts, 3-minute window — tight against SMS intercept + brute force.
+	// Max 3 attempts within the 10-minute verification window.
 	if time.Now().After(otp.ExpiresAt) || otp.Attempts >= 3 {
 		_ = s.otpStore.Delete(ctx, key)
 		return ErrInvalidOTP
 	}
-	expected := otp.CodeHash
-	if expected == "" && otp.Code != "" {
-		// Legacy plaintext entries during rollout
-		expected = hashOTP(otp.Code, s.cfg.JWT.Secret)
-	}
-	if !verifyOTP(code, expected, s.cfg.JWT.Secret) {
+	if !verifyOTP(code, otp.CodeHash, s.otpSecret()) {
 		otp.Attempts++
 		otp.Code = "" // never keep plaintext
 		_ = s.otpStore.Set(ctx, key, otp)
@@ -463,7 +523,6 @@ func subtleConstantTimeCompare(a, b []byte) bool {
 	return result == 0
 }
 
-
 // hashOTP returns HMAC-SHA256(code, secret) hex — OTP never stored in plaintext.
 func hashOTP(code, secret string) string {
 	mac := hmac.New(sha256.New, []byte(secret))
@@ -475,39 +534,58 @@ func verifyOTP(code, codeHash, secret string) bool {
 	if codeHash == "" {
 		return false
 	}
-	// Prefer HMAC form
 	computed := hashOTP(code, secret)
-	if subtle.ConstantTimeCompare([]byte(computed), []byte(codeHash)) == 1 {
-		return true
-	}
-	// Legacy: codeHash might still be plaintext during migration window
-	return subtle.ConstantTimeCompare([]byte(code), []byte(codeHash)) == 1
-}
-
-func generateOTP() string {
-	b := make([]byte, 4)
-	rand.Read(b)
-	code := (int(b[0])|int(b[1])<<8|int(b[2])<<16|int(b[3])<<24) % 1000000
-	if code < 0 { code = -code }
-	if code < 100000 { code += 100000 }
-	return fmt.Sprintf("%d", code)
+	return subtle.ConstantTimeCompare([]byte(computed), []byte(codeHash)) == 1
 }
 
 func maskPhone(phone string) string {
 	if len(phone) < 4 {
 		return "****"
 	}
-	return phone[:3] + "****" + phone[len(phone)-2:]
+	start := 0
+	if strings.HasPrefix(phone, "+") {
+		start = 1
+	}
+	return phone[:start+3] + "****" + phone[len(phone)-2:]
 }
 
 func normalizePhone(phone string) string {
-	cleaned := ""
+	cleaned := make([]byte, 0, len(phone))
 	for _, c := range phone {
-		if c >= '0' && c <= '9' { cleaned += string(c) }
+		if c >= '0' && c <= '9' {
+			cleaned = append(cleaned, byte(c))
+		}
 	}
-	if len(cleaned) == 10 && cleaned[0] == '0' { cleaned = "254" + cleaned[1:] }
-	if len(cleaned) == 9 { cleaned = "254" + cleaned }
-	return cleaned
+	digits := string(cleaned)
+	switch {
+	case len(digits) == 10 && digits[0] == '0' && (digits[1] == '7' || digits[1] == '1'):
+		digits = "254" + digits[1:]
+	case len(digits) == 9 && (digits[0] == '7' || digits[0] == '1'):
+		digits = "254" + digits
+	case len(digits) == 12 && strings.HasPrefix(digits, "254"):
+	default:
+		return ""
+	}
+	if digits[3] != '7' && digits[3] != '1' {
+		return ""
+	}
+	return "+" + digits
 }
+
+func (s *Service) otpSecret() string {
+	if s.cfg == nil {
+		return ""
+	}
+	return s.cfg.JWT.Secret
+}
+
+func (s *Service) defaultOTPChannel() string {
+	if s.cfg == nil || strings.TrimSpace(s.cfg.OTPDefaultChannel) == "" {
+		return "email"
+	}
+	return strings.ToLower(strings.TrimSpace(s.cfg.OTPDefaultChannel))
+}
+
+func (s *Service) DefaultOTPChannel() string { return s.defaultOTPChannel() }
 
 func toTitle(s string) string { return cases.Title(language.English).String(s) }
